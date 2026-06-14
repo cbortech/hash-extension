@@ -4,6 +4,8 @@ Cryptographic hash application-string extension for [`@cbortech/cbor`](https://w
 
 [`@cbortech/cbor`](https://www.npmjs.com/package/@cbortech/cbor) is a TypeScript library for converting between [CBOR](https://www.rfc-editor.org/rfc/rfc8949.html), [CDN](https://datatracker.ietf.org/doc/draft-ietf-cbor-edn-literals/), and JavaScript values.
 
+A playground for `@cbortech/cbor` is published at https://cbor.tech/cbor/.
+
 This extension implements the `hash` application-extension identifier from [CDN](https://datatracker.ietf.org/doc/draft-ietf-cbor-edn-literals/). It computes a cryptographic hash and returns the output as a CBOR byte string.
 
 ## Installation
