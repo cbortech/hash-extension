@@ -29,11 +29,12 @@ const document = cbor.parse(`{
 // document.hash is a bare Uint8Array.
 
 // Convert CDN containing a hash value into CBOR.
-const encoded = cbor.fromCDN("hash'foo'").toCBOR();
+const encoded = cbor.compile("hash'foo'");
 // encoded is CBOR binary data stored as a Uint8Array.
-// Inspect the encoded CBOR value with toHexDump():
-console.log(CBOR.fromCBOR(encoded).toHexDump());
-// 58 20 2C 26 B4 6B 68 FF C6 8F F9 9B 45 3C 1D 30 41 34 13 42 2D 70 64 83 BF A0 F9 8A 5E 88 62 66 E7 AE  -- h'2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae'
+// Inspect the encoded CBOR value with toHex():
+console.log(cbor.toHex(encoded));
+// 58 20  -- Bytes of length 32
+//    2C 26 B4 6B 68 FF C6 8F F9 9B 45 3C 1D 30 41 34 13 42 2D 70 64 83 BF A0 F9 8A 5E 88 62 66 E7 AE
 
 // Format CDN with hash values as h'...'.
 console.log(cbor.format(`{ "hash" : hash'foo' }`, { appStrings: false }));
