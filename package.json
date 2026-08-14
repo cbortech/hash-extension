@@ -1,6 +1,6 @@
 {
   "name": "@cbortech/hash-extension",
-  "version": "0.2.3",
+  "version": "0.27.0",
   "description": "Cryptographic hash application extension for @cbortech/cbor",
   "keywords": [
     "cbor",
