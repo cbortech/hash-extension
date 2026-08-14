@@ -46,10 +46,10 @@ describe("hash — hash'...'", () => {
     expect(value.toCDN()).toBe("hash'foo'");
   });
 
-  test('appStrings:false falls back to plain byte-string notation', () => {
+  test('appPrefix:false falls back to plain byte-string notation', () => {
     const value = cbor.fromCDN("hash'foo'");
 
-    expect(value.toCDN({ appStrings: false })).toBe(`h'${SHA256_FOO}'`);
+    expect(value.toCDN({ appPrefix: false })).toBe(`h'${SHA256_FOO}'`);
   });
 
   test("hash'' hashes empty input", () => {

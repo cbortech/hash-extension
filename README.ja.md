@@ -37,7 +37,7 @@ console.log(cbor.toHex(encoded));
 //    2C 26 B4 6B 68 FF C6 8F F9 9B 45 3C 1D 30 41 34 13 42 2D 70 64 83 BF A0 F9 8A 5E 88 62 66 E7 AE
 
 // ハッシュ値を含む CDN を h'...' としてフォーマットします。
-console.log(cbor.format(`{ "hash" : hash'foo' }`, { appStrings: false }));
+console.log(cbor.format(`{ "hash" : hash'foo' }`, { appPrefix: false }));
 // {"hash":h'2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae'}
 ```
 
