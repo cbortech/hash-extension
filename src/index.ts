@@ -56,7 +56,7 @@ export class CborHashExt extends CborByteString {
   }
 
   override _toCDN(options: ToCDNOptions | undefined, depth: number): string {
-    if (options?.appStrings === false) return super._toCDN(options, depth);
+    if (options?.appPrefix === false) return super._toCDN(options, depth);
 
     const isDefault = this.algorithmId === DEFAULT_ALGORITHM_ID;
 
