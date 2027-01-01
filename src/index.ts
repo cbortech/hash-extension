@@ -6,279 +6,252 @@ import {
   CborUint,
   type CborItem,
 } from '@cbortech/cbor/ast';
+import {
+  adjustAppSeqIndicator,
+  canonicalEncodingWidth,
+  decideTaggedAppSeqRendering,
+  resolveEiSuffix,
+  type AppSeqRenderDecision,
+} from '@cbortech/cbor/cdn';
 import { sha1 } from '@noble/hashes/legacy.js';
 import { sha256, sha384, sha512, sha512_256 } from '@noble/hashes/sha2.js';
 import { shake128_32, shake256_64 } from '@noble/hashes/sha3.js';
 
-type HashFn = (data: Uint8Array) => Uint8Array;
+// ─── Algorithms ───────────────────────────────────────────────────────────────
+
+/** A hash function of the COSE Algorithms registry. */
+interface HashAlgorithm {
+  id: number;
+  name: string;
+  digest: (data: Uint8Array) => Uint8Array;
+}
+
+const ALGORITHMS: readonly HashAlgorithm[] = [
+  { id: -14, name: 'SHA-1', digest: sha1 },
+  {
+    id: -15,
+    name: 'SHA-256/64',
+    digest: (data) => sha256(data).slice(0, 8),
+  },
+  { id: -16, name: 'SHA-256', digest: sha256 },
+  { id: -17, name: 'SHA-512/256', digest: sha512_256 },
+  { id: -18, name: 'SHAKE128', digest: shake128_32 },
+  { id: -43, name: 'SHA-384', digest: sha384 },
+  { id: -44, name: 'SHA-512', digest: sha512 },
+  { id: -45, name: 'SHAKE256', digest: shake256_64 },
+];
+
+const ALGORITHM_BY_ID = new Map(ALGORITHMS.map((a) => [a.id, a]));
+const ALGORITHM_BY_NAME = new Map(ALGORITHMS.map((a) => [a.name, a]));
 
 const PREFIX_HASH = 'hash';
 const DEFAULT_ALGORITHM_ID = -16;
 
-const COSE_HASH_FN = new Map<number, HashFn>([
-  [-14, sha1],
-  [-15, (data) => sha256(data).slice(0, 8)],
-  [-16, sha256],
-  [-17, sha512_256],
-  [-18, shake128_32],
-  [-43, sha384],
-  [-44, sha512],
-  [-45, shake256_64],
-]);
+type HashInput = CborTextString | CborByteString;
 
-const COSE_NAME_TO_ID = new Map<string, number>([
-  ['SHA-1', -14],
-  ['SHA-256/64', -15],
-  ['SHA-256', -16],
-  ['SHA-512/256', -17],
-  ['SHAKE128', -18],
-  ['SHA-384', -43],
-  ['SHA-512', -44],
-  ['SHAKE256', -45],
-]);
+const textEncoder = new TextEncoder();
 
-const COSE_ID_TO_NAME = new Map<number, string>(
-  [...COSE_NAME_TO_ID.entries()].map(([name, id]) => [id, name])
-);
+function digestOf(input: HashInput, algorithm: HashAlgorithm): Uint8Array {
+  return algorithm.digest(
+    input instanceof CborTextString
+      ? textEncoder.encode(input.value)
+      : input.value
+  );
+}
 
+// ─── Literals ─────────────────────────────────────────────────────────────────
+
+// `ignoreBOM: true` *keeps* a U+FEFF at the start, which is part of the input.
+const utf8Strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+const NON_PRINTABLE = /[\x00-\x1f\x7f]/;
+const TO_ESCAPE = /['\\\x00-\x1f\x7f\u200b-\u200d\u2028\u2029\ufeff]/g;
+const SHORT_ESCAPES: Record<string, string> = {
+  "'": "\\'",
+  '\\': '\\\\',
+  '\n': '\\n',
+  '\r': '\\r',
+  '\t': '\\t',
+};
+
+/** `'…'`, as a byte string or as what follows the prefix of an app-string. */
+function singleQuoted(text: string): string {
+  const escaped = text.replace(
+    TO_ESCAPE,
+    (char) =>
+      SHORT_ESCAPES[char] ??
+      `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+  );
+  return `'${escaped}'`;
+}
+
+/** The text to write `bytes` as, or `undefined` if they need `h'…'` etc. */
+function textOfBytes(
+  bytes: Uint8Array,
+  sqstr: ToCDNOptions['sqstr'] = 'printable-string'
+): string | undefined {
+  if (sqstr === 'none') return undefined;
+  let text: string;
+  try {
+    text = utf8Strict.decode(bytes);
+  } catch {
+    return undefined;
+  }
+  return sqstr === 'string' || !NON_PRINTABLE.test(text) ? text : undefined;
+}
+
+function bytesLiteral(
+  bytes: Uint8Array,
+  options: ToCDNOptions | undefined
+): string {
+  const text = textOfBytes(bytes, options?.sqstr);
+  return text !== undefined
+    ? singleQuoted(text)
+    : new CborByteString(bytes).toCDN({
+        bstrEncoding: options?.bstrEncoding,
+        sqstr: 'none',
+      });
+}
+
+/** `hash'…'` or `hash<<…>>` in the shortest form for this input. */
+function hashLiteral(
+  input: HashInput,
+  algorithm: HashAlgorithm,
+  options: ToCDNOptions | undefined
+): string {
+  const isDefault = algorithm.id === DEFAULT_ALGORITHM_ID;
+  const isText = input instanceof CborTextString;
+  const data = isText
+    ? singleQuoted(input.value)
+    : bytesLiteral(input.value, options);
+  if (!isDefault) return `${PREFIX_HASH}<<${data}, "${algorithm.name}">>`;
+  return isText ? `${PREFIX_HASH}${data}` : `${PREFIX_HASH}<<${data}>>`;
+}
+
+// ─── CborItem subclass ────────────────────────────────────────────────────────
+
+/**
+ * `decideTaggedAppSeqRendering()` with the node as the last argument. Versions
+ * of `@cbortech/cbor` up to 0.27.3 don't declare it, and ignore it. Later ones
+ * need it to keep the comments in `hash<<…>>`.
+ */
+const decideRendering: (
+  ...args: [...Parameters<typeof decideTaggedAppSeqRendering>, node?: CborItem]
+) => AppSeqRenderDecision = decideTaggedAppSeqRendering;
+
+/** Byte string of a hash value whose toCDN() emits hash'…' notation. */
 export class CborHashExt extends CborByteString {
-  private readonly input: CborTextString | CborByteString;
+  private readonly input: HashInput;
   private readonly algorithmId: number;
 
-  constructor(
-    output: Uint8Array,
-    input: CborTextString | CborByteString,
-    algorithmId: number
-  ) {
+  constructor(output: Uint8Array, input: HashInput, algorithmId: number) {
     super(output);
     this.input = input;
     this.algorithmId = algorithmId;
   }
 
   override _toCDN(options: ToCDNOptions | undefined, depth: number): string {
-    if (options?.appPrefix === false) return super._toCDN(options, depth);
+    const algorithm = ALGORITHM_BY_ID.get(this.algorithmId);
+    if (
+      options?.appPrefix === false ||
+      algorithm === undefined ||
+      !this._isDigestOfInput(algorithm)
+    )
+      return super._toCDN(options, depth);
 
-    const isDefault = this.algorithmId === DEFAULT_ALGORITHM_ID;
+    const decision = decideRendering(
+      options,
+      this.appSeqSource,
+      undefined,
+      this.appSeqSourceFeatures,
+      undefined,
+      this
+    );
+    if (decision === 'structural') return super._toCDN(options, depth);
 
-    if (this.input instanceof CborTextString && isDefault) {
-      return `${PREFIX_HASH}${escapeAppString(this.input.value)}`;
-    }
+    const indicator = resolveEiSuffix(options, this.encodingWidth, () =>
+      canonicalEncodingWidth(BigInt(this.value.length))
+    );
+    return decision === 'adjusted'
+      ? adjustAppSeqIndicator(
+          this.appSeqSource!,
+          indicator,
+          options,
+          this.appSeqInnerEnd,
+          this.appSeqComments
+        )
+      : hashLiteral(this.input, algorithm, options) + indicator;
+  }
 
-    const dataCdn =
-      this.input instanceof CborTextString
-        ? escapeAppString(this.input.value)
-        : serializeBytes(
-            this.input.value,
-            options?.bstrEncoding ?? 'hex',
-            options?.sqstr
-          );
-
-    if (isDefault) return `${PREFIX_HASH}<<${dataCdn}>>`;
-
-    const algorithmName = COSE_ID_TO_NAME.get(this.algorithmId);
-    const algorithmCdn =
-      algorithmName === undefined
-        ? String(this.algorithmId)
-        : `"${algorithmName}"`;
-    return `${PREFIX_HASH}<<${dataCdn}, ${algorithmCdn}>>`;
+  /**
+   * Whether hash'…' still stands for `value`. The contents of that, and of the
+   * input, can be changed after parsing.
+   */
+  private _isDigestOfInput(algorithm: HashAlgorithm): boolean {
+    const digest = digestOf(this.input, algorithm);
+    return (
+      digest.length === this.value.length &&
+      digest.every((byte, i) => byte === this.value[i])
+    );
   }
 }
 
-function resolveAlgorithmId(item: CborItem): number {
-  if (item instanceof CborUint) return Number(item.value);
-  if (item instanceof CborNint) return Number(item.value);
+// ─── Extension ────────────────────────────────────────────────────────────────
+
+function resolveAlgorithm(item: CborItem): HashAlgorithm {
+  if (item instanceof CborUint || item instanceof CborNint) {
+    const algorithm = ALGORITHM_BY_ID.get(Number(item.value));
+    if (algorithm === undefined)
+      throw new SyntaxError(
+        `hash: unsupported COSE algorithm ID ${item.value}`
+      );
+    return algorithm;
+  }
   if (item instanceof CborTextString) {
-    const id = COSE_NAME_TO_ID.get(item.value);
-    if (id === undefined) {
+    const algorithm = ALGORITHM_BY_NAME.get(item.value);
+    if (algorithm === undefined)
       throw new SyntaxError(
         `hash: unknown algorithm name: ${JSON.stringify(item.value)}`
       );
-    }
-    return id;
+    return algorithm;
   }
   throw new SyntaxError('hash: algorithm must be an integer or text string');
 }
 
-function computeHash(
-  input: CborTextString | CborByteString,
-  algorithmId: number
-): CborHashExt {
-  const data =
-    input instanceof CborTextString
-      ? new TextEncoder().encode(input.value)
-      : input.value;
-  const fn = COSE_HASH_FN.get(algorithmId);
-  if (fn === undefined) {
-    throw new SyntaxError(`hash: unsupported COSE algorithm ID ${algorithmId}`);
-  }
-  return new CborHashExt(fn(data), input, algorithmId);
+const DEFAULT_ALGORITHM = ALGORITHM_BY_ID.get(DEFAULT_ALGORITHM_ID)!;
+
+function computeHash(input: HashInput, algorithm: HashAlgorithm): CborHashExt {
+  return new CborHashExt(digestOf(input, algorithm), input, algorithm.id);
 }
 
 export const hash: CborExtension = {
   appStringPrefixes: [PREFIX_HASH],
+  // The result is a dedicated subclass that regenerates its notation by
+  // default; 'optional' keeps the source spelling only when
+  // ToCDNOptions.preserveAppPrefix is set, without changing the class.
+  preserveAppSeqSource: 'optional',
 
   parseAppString(_prefix: string, content: string): CborItem {
-    return computeHash(new CborTextString(content), DEFAULT_ALGORITHM_ID);
+    return computeHash(new CborTextString(content), DEFAULT_ALGORITHM);
   },
 
   parseAppSequence(_prefix: string, items: CborItem[]): CborItem {
-    if (items.length === 0 || items.length > 2) {
+    if (items.length === 0 || items.length > 2)
       throw new SyntaxError(
         `hash<<...>>: expected 1 or 2 items, got ${items.length}`
       );
-    }
 
-    const input = items[0];
-    if (
-      !(input instanceof CborTextString) &&
-      !(input instanceof CborByteString)
-    ) {
+    const [input, algorithm] = items;
+    if (!(input instanceof CborTextString || input instanceof CborByteString))
       throw new SyntaxError(
         'hash: first argument must be a text or byte string'
       );
-    }
 
-    const algorithmId =
-      items.length === 2 ? resolveAlgorithmId(items[1]) : DEFAULT_ALGORITHM_ID;
-    return computeHash(input, algorithmId);
+    return computeHash(
+      input,
+      algorithm === undefined ? DEFAULT_ALGORITHM : resolveAlgorithm(algorithm)
+    );
   },
 };
 
 export default hash;
-
-function toHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function toBase64(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/=/g, '');
-}
-
-function toBase64Url(bytes: Uint8Array): string {
-  return toBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_');
-}
-
-const B32_ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-const H32_ALPHA = '0123456789ABCDEFGHIJKLMNOPQRSTUV';
-
-function base32Encode(bytes: Uint8Array, alphabet: string): string {
-  let result = '';
-  let buffer = 0;
-  let bufferBits = 0;
-
-  for (const byte of bytes) {
-    buffer = (buffer << 8) | byte;
-    bufferBits += 8;
-    while (bufferBits >= 5) {
-      bufferBits -= 5;
-      result += alphabet[(buffer >> bufferBits) & 0x1f];
-    }
-  }
-
-  if (bufferBits > 0) result += alphabet[(buffer << (5 - bufferBits)) & 0x1f];
-  return result;
-}
-
-function serializeBytes(
-  bytes: Uint8Array,
-  encoding?: 'hex' | 'base64' | 'base64url' | 'base32' | 'base32hex',
-  sqstr?: 'printable-string' | 'string' | 'none'
-): string {
-  if (sqstr === 'string') {
-    const text = tryDecodeUtf8(bytes);
-    if (text !== null) return escapeSingleQuoted(text);
-  }
-
-  if (sqstr === 'printable-string' || sqstr === undefined) {
-    const text = tryDecodeUtf8(bytes);
-    if (text !== null && !hasNonPrintable(text)) {
-      return escapeSingleQuoted(text);
-    }
-  }
-
-  switch (encoding) {
-    case 'base64':
-      return `b64'${toBase64(bytes)}'`;
-    case 'base64url':
-      return `b64'${toBase64Url(bytes)}'`;
-    case 'base32':
-      return `b32'${base32Encode(bytes, B32_ALPHA)}'`;
-    case 'base32hex':
-      return `h32'${base32Encode(bytes, H32_ALPHA)}'`;
-    case 'hex':
-    default:
-      return `h'${toHex(bytes)}'`;
-  }
-}
-
-function tryDecodeUtf8(bytes: Uint8Array): string | null {
-  try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    return null;
-  }
-}
-
-function hasNonPrintable(value: string): boolean {
-  for (const char of value) {
-    const codePoint = char.codePointAt(0);
-    if (codePoint !== undefined && (codePoint < 0x20 || codePoint === 0x7f)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function escapeAppString(value: string): string {
-  return escapeQuoted(value, "'");
-}
-
-function escapeSingleQuoted(value: string): string {
-  return escapeQuoted(value, "'");
-}
-
-function escapeQuoted(value: string, quote: string): string {
-  let result = quote;
-  const quoteCodePoint = quote.codePointAt(0);
-
-  for (const char of value) {
-    const codePoint = char.codePointAt(0);
-    if (codePoint === undefined) continue;
-
-    switch (char) {
-      case '\\':
-        result += '\\\\';
-        break;
-      case '\n':
-        result += '\\n';
-        break;
-      case '\r':
-        result += '\\r';
-        break;
-      case '\t':
-        result += '\\t';
-        break;
-      default:
-        if (codePoint === quoteCodePoint) {
-          result += `\\${quote}`;
-        } else if (
-          codePoint < 0x20 ||
-          codePoint === 0x7f ||
-          codePoint === 0x2028 ||
-          codePoint === 0x2029 ||
-          codePoint === 0x200b ||
-          codePoint === 0x200c ||
-          codePoint === 0x200d ||
-          codePoint === 0xfeff
-        ) {
-          result += `\\u${codePoint.toString(16).padStart(4, '0')}`;
-        } else {
-          result += char;
-        }
-    }
-  }
-
-  return result + quote;
-}

@@ -9,13 +9,14 @@ export default defineConfig({
   plugins: [
     dts({
       include: ['src/**/*'],
+      exclude: ['src/**/*.test.ts'],
       outDir: 'dist',
       rollupTypes: true,
     }),
   ],
   build: {
     lib: {
-      entry: resolve(__dirname, 'src/index.ts'),
+      entry: resolve(import.meta.dirname, 'src/index.ts'),
       name: 'hash-extension',
       formats: ['es', 'cjs'],
       fileName: (format) => {
@@ -28,6 +29,7 @@ export default defineConfig({
       external: [
         '@cbortech/cbor',
         '@cbortech/cbor/ast',
+        '@cbortech/cbor/cdn',
         '@noble/hashes/legacy.js',
         '@noble/hashes/sha2.js',
         '@noble/hashes/sha3.js',
