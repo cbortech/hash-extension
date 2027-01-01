@@ -158,6 +158,132 @@ describe('hash — serialization options', () => {
   });
 });
 
+describe('hash — encoding indicators', () => {
+  test.each(["hash'foo'_1", "hash<<'foo'>>_2", 'hash<<\'foo\', "SHA-512">>_1'])(
+    '%s keeps its indicator, and so its CBOR encoding',
+    (source) => {
+      const value = cbor.fromCDN(source);
+
+      expect(value.toCDN()).toBe(source);
+      expect(cbor.fromCDN(value.toCDN()).toCBOR()).toEqual(value.toCBOR());
+    }
+  );
+
+  test("encodingIndicators:'never' drops it", () => {
+    const value = cbor.fromCDN("hash'foo'_1");
+
+    expect(value.toCDN({ encodingIndicators: 'never' })).toBe("hash'foo'");
+  });
+
+  test.each([
+    ["hash'foo'", "hash'foo'_0"],
+    ["hash'foo'_1", "hash'foo'_1"],
+    ['hash<<"foo", -15>>', 'hash<<\'foo\', "SHA-256/64">>_i'],
+  ])("encodingIndicators:'always' writes %s as %s", (source, expected) => {
+    const value = cbor.fromCDN(source);
+
+    expect(value.toCDN({ encodingIndicators: 'always' })).toBe(expected);
+  });
+});
+
+describe('hash — preserveAppPrefix', () => {
+  test.each([
+    'hash`foo`',
+    'hash<<"foo">>',
+    "hash<<b64'AQI', -16>>",
+    "hash<<'foo', -44>>_1",
+    "hash<< /data/ 'foo', /SHA-512/ -44 >>",
+  ])('keeps %s', (source) => {
+    const value = cbor.fromCDN(source);
+
+    expect(value).toBeInstanceOf(CborHashExt);
+    expect(value.toCDN({ preserveAppPrefix: true })).toBe(source);
+  });
+
+  test('encodingIndicators applies to the kept source', () => {
+    const value = cbor.fromCDN('hash`foo`_1');
+
+    expect(
+      value.toCDN({ preserveAppPrefix: true, encodingIndicators: 'never' })
+    ).toBe('hash`foo`');
+  });
+
+  test('appPrefix:false goes first', () => {
+    const value = cbor.fromCDN('hash`foo`');
+
+    expect(value.toCDN({ preserveAppPrefix: true, appPrefix: false })).toBe(
+      `h'${SHA256_FOO}'`
+    );
+  });
+
+  test('a source of several lines is not kept in single-line output', () => {
+    const source = "hash<<\n  'foo'\n>>";
+    const value = cbor.fromCDN(source);
+
+    expect(value.toCDN({ preserveAppPrefix: true })).toBe("hash<<'foo'>>");
+    expect(value.toCDN({ preserveAppPrefix: true, indent: 2 })).toBe(source);
+  });
+});
+
+describe('hash — input that needs care', () => {
+  const read = (source: string) =>
+    (cbor.fromCDN(source) as CborByteString).value;
+
+  test.each([
+    ["hash<<h'efbbbf666f6f'>>", undefined],
+    ["hash<<h'efbbbf0102'>>", 'string'],
+    ["hash<<h'efbbbf0102'>>", 'none'],
+    ['hash<<"\\ufefffoo">>', undefined],
+  ] as const)('a BOM is kept: %s, sqstr: %s', (source, sqstr) => {
+    const value = cbor.fromCDN(source) as CborByteString;
+
+    expect(read(value.toCDN({ sqstr }))).toEqual(value.value);
+  });
+
+  test('special characters are escaped', () => {
+    const value = cbor.fromCDN(
+      String.raw`hash<<"'\\\n\r\t\u0000\u007f\u200b\u2028é😀">>`
+    ) as CborByteString;
+    const text = value.toCDN();
+
+    expect(text).toBe(String.raw`hash'\'\\\n\r\t\u0000\u007f\u200b\u2028é😀'`);
+    expect(read(text)).toEqual(value.value);
+  });
+
+  test.each([
+    ['base64', "b64'-_8'", "b64'+/8'"],
+    ['base64url', "b64'-_8'", "b64'-_8'"],
+  ] as const)('bstrEncoding:%s', (bstrEncoding, input, expected) => {
+    const value = cbor.fromCDN(`hash<<${input}>>`) as CborByteString;
+    const text = value.toCDN({ bstrEncoding });
+
+    expect(text).toBe(`hash<<${expected}>>`);
+    expect(read(text)).toEqual(value.value);
+  });
+});
+
+describe('hash — changes after parsing', () => {
+  test.each([undefined, { preserveAppPrefix: true }])(
+    "changed bytes are written as h'...' (%o)",
+    (options) => {
+      const value = cbor.fromCDN("hash'foo'") as CborByteString;
+      value.value[0] = 0;
+
+      expect(value.toCDN(options)).toBe(`h'00${SHA256_FOO.slice(2)}'`);
+    }
+  );
+
+  test('a changed input is not shown for the old hash', () => {
+    const input = new CborByteString(Uint8Array.of(1, 2));
+    const value = hash.parseAppSequence!('hash', [input]) as CborByteString;
+    expect(value.toCDN()).toBe("hash<<h'0102'>>");
+
+    input.value[0] = 9;
+
+    expect(value.toCDN()).toBe(value.toCDN({ appPrefix: false }));
+  });
+});
+
 describe('hash — CBOR round-trip', () => {
   test('encoded hash output decodes as the same byte string', () => {
     const encoded = cbor.fromCDN("hash'foo'").toCBOR();
